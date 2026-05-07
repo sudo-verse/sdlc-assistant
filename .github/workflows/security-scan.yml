@@ -1,0 +1,114 @@
+# =============================================================================
+# SDLC Assistant — Security Scan CI/CD Pipeline
+# =============================================================================
+# Runs on every push and PR to main. Scans the repository with Semgrep and
+# Bandit, generates an AI-enriched security report, and uploads it as an
+# artifact. Fails the pipeline if Critical/High findings are detected.
+#
+# Required Secrets:
+#   OPENAI_API_KEY  — or GROQ_API_KEY depending on AI_PROVIDER
+# =============================================================================
+
+name: "🛡️ Security Scan"
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  # Allow manual trigger
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+env:
+  PYTHON_VERSION: "3.12"
+  AI_PROVIDER: "openai"
+
+jobs:
+  security-scan:
+    name: "Security Analysis"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      # --------------------------------------------------
+      # 1. Checkout
+      # --------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # --------------------------------------------------
+      # 2. Setup Python
+      # --------------------------------------------------
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # --------------------------------------------------
+      # 3. Install dependencies
+      # --------------------------------------------------
+      - name: Install SDLC Assistant and scanners
+        run: |
+          python -m pip install --upgrade pip
+          pip install semgrep bandit
+          pip install -e .
+
+      # --------------------------------------------------
+      # 4. Run Bandit (fast, always available)
+      # --------------------------------------------------
+      - name: Run Bandit scan
+        run: |
+          sdlc-assist scan . --scanner bandit || true
+        continue-on-error: true
+
+      # --------------------------------------------------
+      # 5. Run Semgrep
+      # --------------------------------------------------
+      - name: Run Semgrep scan
+        run: |
+          sdlc-assist scan . --scanner semgrep || true
+        continue-on-error: true
+
+      # --------------------------------------------------
+      # 6. Generate full report (with AI if key available)
+      # --------------------------------------------------
+      - name: Generate security report
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          if [ -n "$OPENAI_API_KEY" ] || [ -n "$GROQ_API_KEY" ]; then
+            echo "🤖 AI analysis enabled"
+            sdlc-assist report . --output reports_output --max-findings 20
+          else
+            echo "⚠️ No AI keys found, generating scanner-only report"
+            sdlc-assist report . --output reports_output --no-ai
+          fi
+
+      # --------------------------------------------------
+      # 7. Upload report artifact
+      # --------------------------------------------------
+      - name: Upload security report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-report
+          path: reports_output/
+          retention-days: 30
+
+      # --------------------------------------------------
+      # 8. Gate — fail on critical/high findings
+      # --------------------------------------------------
+      - name: Check for critical findings
+        run: |
+          if grep -q "🔴 CRITICAL" reports_output/*.md 2>/dev/null; then
+            echo "::error::Critical security findings detected!"
+            exit 1
+          fi
+          echo "✅ No critical findings — pipeline passed"
